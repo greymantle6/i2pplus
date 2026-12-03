@@ -16,6 +16,8 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -23,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 import java.util.regex.Matcher;
@@ -115,12 +118,14 @@ class BanlistRenderer {
         Map<String, String> hostnameMap = new HashMap<>();
         Map<String, String> capsMap = new HashMap<>();
         Map<String, String> versionMap = new HashMap<>();
-        List<IPBanEntry> ipBans = new ArrayList<>();
-        Set<String> seenIPs = new HashSet<>();
+        Map<String, IPBanEntry> activeIPBans = new HashMap<>();
         File logDir = new File(_context.getRouterDir(), "sessionbans");
         File logFile = new File(logDir, "sessionbans.txt");
         if (!logFile.exists()) {
-        return new Object[] { ipMap, hostnameMap, capsMap, ipBans, versionMap };
+            return new Object[] {
+                ipMap, hostnameMap, capsMap,
+                new ArrayList<IPBanEntry>(), versionMap
+            };
         }
         long now = _context.clock().now();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(new BufferedInputStream(new FileInputStream(logFile)), StandardCharsets.UTF_8))) {
@@ -165,17 +170,33 @@ class BanlistRenderer {
                 if (parts.length >= 4 && (hash.isEmpty() || hash.equals("UNKNOWN")) && !ipPort.isEmpty()) {
                     String reason = parts[3].trim();
                     String durationStr = parts.length >= 5 ? parts[4].trim() : "";
-                    long expires = parseDuration(durationStr, now);
+                    long expires = now;
+                    try {
+                        SimpleDateFormat fmt = new SimpleDateFormat(
+                            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+                        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                        fmt.setLenient(false);
+
+                        long banTime = fmt.parse(parts[0].trim()).getTime();
+                        expires = parseDuration(durationStr, banTime);
+                    } catch (ParseException e) {
+                        // Malformed timestamp: do not treat the historical ban as active.
+                    }
                     if (expires > now) {
                         String ipOnly = extractIP(ipPort);
-                        if (!seenIPs.contains(ipOnly)) {
-                            seenIPs.add(ipOnly);
-                            ipBans.add(new IPBanEntry(ipPort, hostname, reason, expires, durationStr));
+                        IPBanEntry existing = activeIPBans.get(ipOnly);
+
+                        if (existing == null || expires > existing.expires) {
+                            activeIPBans.put(ipOnly,
+                                new IPBanEntry(ipPort, hostname, reason, expires, durationStr));
                         }
                     }
                 }
             }
         } catch (IOException e) { /* ignored */ }
+
+        List<IPBanEntry> ipBans = new ArrayList<>(activeIPBans.values());
+
         return new Object[] { ipMap, hostnameMap, capsMap, ipBans, versionMap };
     }
 
@@ -387,25 +408,49 @@ class BanlistRenderer {
      *
      * @param durationStr the duration to parse, e.g. "7d", "12h", "30m", "500ms" or "FOREVER"
      * @param now the current time in ms the expiration is based on
-     * @return the expiration time in ms; FOREVER means 180 days out, an
+     * @return the expiration time in ms; FOREVER means Long.MAX_VALUE, an
      *         unparseable or unit-less value means now
      */
     private long parseDuration(String durationStr, long now) {
-        if (durationStr.equals("FOREVER")) {
-            return now + 180L * 24 * 60 * 60 * 1000;
+        if (durationStr == null || durationStr.isEmpty()) {
+            return now;
         }
+        if (durationStr.equals("FOREVER")) {
+            return Long.MAX_VALUE;
+        }
+
+        long multiplier;
+        String value;
+
+        if (durationStr.endsWith("ms")) {
+            multiplier = 1L;
+            value = durationStr.substring(0, durationStr.length() - 2);
+        } else if (durationStr.endsWith("d")) {
+            multiplier = 24L * 60 * 60 * 1000;
+            value = durationStr.substring(0, durationStr.length() - 1);
+        } else if (durationStr.endsWith("h")) {
+            multiplier = 60L * 60 * 1000;
+            value = durationStr.substring(0, durationStr.length() - 1);
+        } else if (durationStr.endsWith("m")) {
+            multiplier = 60L * 1000;
+            value = durationStr.substring(0, durationStr.length() - 1);
+        } else {
+            return now;
+        }
+
         try {
-            if (durationStr.endsWith("d")) {
-                return now + Long.parseLong(durationStr.substring(0, durationStr.length() - 1)) * 24 * 60 * 60 * 1000;
-            } else if (durationStr.endsWith("h")) {
-                return now + Long.parseLong(durationStr.substring(0, durationStr.length() - 1)) * 60 * 60 * 1000;
-            } else if (durationStr.endsWith("m")) {
-                return now + Long.parseLong(durationStr.substring(0, durationStr.length() - 1)) * 60 * 1000;
-            } else if (durationStr.endsWith("ms")) {
-                return now + Long.parseLong(durationStr.substring(0, durationStr.length() - 2));
+            long amount = Long.parseLong(value);
+            if (amount <= 0) {
+                return now;
             }
-        } catch (NumberFormatException e) { /* ignored */ }
-        return now;
+
+            long duration = Math.multiplyExact(amount, multiplier);
+            return Math.addExact(now, duration);
+        } catch (NumberFormatException e) {
+            return now;
+        } catch (ArithmeticException e) {
+            return now;
+        }
     }
 
     /**
@@ -696,8 +741,13 @@ class BanlistRenderer {
 
         // Render IP-only bans
         for (IPBanEntry ipBan : ipOnlyBans) {
-            long msLeft = ipBan.expires - now;
-            String expireString = DataHelper.formatDuration2(msLeft);
+            long msLeft = ipBan.expires == Long.MAX_VALUE
+                ? Long.MAX_VALUE
+                : ipBan.expires - now;
+
+            String expireString = ipBan.expires == Long.MAX_VALUE
+                ? _t("Forever")
+                : DataHelper.formatDuration2(msLeft);
             // Extract IP and port from the IP field
             String ip = extractIP(ipBan.ip);
             String port = extractPort(ipBan.ip);
