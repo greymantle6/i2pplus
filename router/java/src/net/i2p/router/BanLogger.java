@@ -12,6 +12,7 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
+import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
 import java.util.Date;
@@ -51,6 +52,7 @@ public class BanLogger {
         protected DateFormat initialValue() {
             SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
             fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+            fmt.setLenient(false);
             return fmt;
         }
     };
@@ -155,9 +157,16 @@ public class BanLogger {
                     String loggedIP = parts[2].trim();
                     String durationStr = parts[4].trim();
                     if ("UNKNOWN".equals(hash) && ip.equals(loggedIP)) {
-                        long expires = parseDuration(durationStr, now);
-                        if (expires > now) {
-                            return true;
+                        try {
+                            DateFormat fmt = _dateFormat.get();
+                            long banTime = fmt.parse(parts[0].trim()).getTime();
+                            long expires = parseDuration(durationStr, banTime);
+
+                            if (expires > now) {
+                                return true;
+                            }
+                        } catch (ParseException e) {
+                            // Ignore records with malformed timestamps.
                         }
                     }
                 }
@@ -809,8 +818,16 @@ public class BanLogger {
             durationStr = durationStr.substring(0, durationStr.length() - 2);
         }
         try {
-            return now + (Long.parseLong(durationStr) * multiplier);
+            long amount = Long.parseLong(durationStr);
+            if (amount <= 0) {
+                return now;
+            }
+
+            long duration = Math.multiplyExact(amount, multiplier);
+            return Math.addExact(now, duration);
         } catch (NumberFormatException e) {
+            return now;
+        } catch (ArithmeticException e) {
             return now;
         }
     }
